@@ -1,0 +1,31 @@
+--- a/host-service.mjs
++++ b/host-service.mjs
+@@ -150,7 +150,7 @@
+   let socketIdentity;
+   const server = net.createServer(socket => {
+     let buffered = Buffer.alloc(0);
+-    let chain = Promise.resolve();
++    let inFlight = 0;
+     let service;
+     const getService = () => {
+       if (!service) {
+@@ -175,7 +175,9 @@
+         if (newline > maxMessageBytes) { socket.destroy(new Error('request too large')); return; }
+         const line = buffered.subarray(0, newline).toString('utf8');
+         buffered = buffered.subarray(newline + 1);
+-        chain = chain.then(async () => {
++        // The backend schedules by window ID; response IDs allow independent completion.
++        if (++inFlight > 64) { socket.destroy(); return; }
++        (async () => {
+           let message;
+           try { message = JSON.parse(line); }
+           catch { throw new Error('invalid host bridge request'); }
+@@ -198,7 +200,7 @@
+           if (message.control !== undefined) throw new Error('invalid Linux Computer Use host control request');
+           try { writeResponse(socket, { id: message.id, result: await getService().handleRpc(message.input) }); }
+           catch (error) { writeResponse(socket, { id: message.id, error: error instanceof Error ? error.message : String(error) }); }
+-        }).catch(() => socket.destroy());
++        })().catch(() => socket.destroy()).finally(() => { inFlight--; });
+       }
+     });
+   });

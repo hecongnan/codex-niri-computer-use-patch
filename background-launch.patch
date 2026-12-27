@@ -1,0 +1,396 @@
+--- a/native-backend-service.mjs
++++ b/native-backend-service.mjs
+@@ -1,9 +1,11 @@
+ import { spawn } from 'node:child_process';
+-import { readFileSync, readdirSync, realpathSync } from 'node:fs';
++import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+ import { basename, join } from 'node:path';
+-import { createInterface } from 'node:readline';
+-import { fileURLToPath } from 'node:url';
+-import { nativeTarget, validateNativeRequest } from './native-protocol.mjs';
++import { Observers, readState } from './observe.mjs';
++import { schedule } from './schedule.mjs';
++import { NiriSession, describe } from './niri-session.mjs';
++import { act } from './niri-actions.mjs';
++import { validateNativeRequest } from './native-protocol.mjs';
+
+ // Only desktop entries advertised by the current session can be launched.
+ // Never interpret an app id as a command, path, URL, or shell fragment.
+@@ -51,10 +53,38 @@
+   return environment;
+ }
+
+-function runNativeCommand(command, args) {
++async function launchInBackground(file, contents, token) {
++  // Niri decides whether to focus the window when it maps. Never restore
++  // a saved focus afterwards: the user may have moved on in the meantime.
++  const env = niriEnvironment();
++  env.NIRI_AGENT_LAUNCH = '1';
++  env.CUA_LAUNCH_ID = token;
++  delete env.XDG_ACTIVATION_TOKEN;
++  delete env.DESKTOP_STARTUP_ID;
++  // The desktop shell may disable its own AT-SPI bridge. Its children need theirs.
++  delete env.NO_AT_BRIDGE;
++
++  // D-Bus activation and systemd user services don't inherit gio's env.
++  // Keep Exec field expansion in GIO, and leave installed entries untouched.
++  const direct = contents
++    .replace(/^DBusActivatable[ \t]*=[ \t]*true[ \t]*$/gm, 'DBusActivatable=false')
++    .replace(/^(Exec=(?:\/[^\s"]*\/)?systemd-run[ \t]+--user)(?=[ \t])/gm,
++      `$1 --setenv=NIRI_AGENT_LAUNCH=1 --setenv=CUA_LAUNCH_ID=${token}`);
++  if (direct === contents) return runNativeCommand('gio', ['launch', file], env);
++  const dir = mkdtempSync(join(env.XDG_RUNTIME_DIR, 'cua-launch-'));
++  try {
++    const entry = join(dir, basename(file));
++    writeFileSync(entry, direct, { mode: 0o600, flag: 'wx' });
++    await runNativeCommand('gio', ['launch', entry], env);
++  } finally {
++    rmSync(dir, { recursive: true, force: true });
++  }
++}
++
++function runNativeCommand(command, args, env = niriEnvironment()) {
+   return new Promise((resolve, reject) => {
+     const child = spawn(command, args, {
+-      stdio: ['ignore', 'ignore', 'pipe'], env: niriEnvironment(), detached: command === 'gio',
++      stdio: ['ignore', 'ignore', 'pipe'], env, detached: command === 'gio',
+     });
+     let diagnostic = '';
+     child.stderr.on('data', chunk => { diagnostic = (diagnostic + chunk.toString()).slice(-2048); });
+@@ -68,119 +98,47 @@
+   });
+ }
+
+-function parseBackendJson(text) {
+-  return JSON.parse(text, (key, value, context) =>
+-    key === 'window_id' && typeof value === 'number' && !Number.isSafeInteger(value)
+-      ? context.source : value);
+-}
+-
+-// This host-side process owns the Rust backend. Failed or interrupted requests
+-// are never retried because input may already have reached the desktop.
++// Only passive AX and image work leaves the host. Never delegate input to
++// a backend with a foreground fallback.
+ export function createNativeBackendService({
+-  command = fileURLToPath(new URL('../bin/codex-computer-use-linux', import.meta.url)),
+-  args = ['mcp'], timeoutMs = 120_000,
++  session = new NiriSession(niriEnvironment().NIRI_SOCKET),
++  workers = new Observers(),
+ } = {}) {
+-  let child, ready, failure, sequence = 0;
+-  const pending = new Map();
+-  function stop(error) {
+-    failure ??= error;
+-    for (const { reject, timer } of pending.values()) {
+-      clearTimeout(timer);
+-      reject(failure);
+-    }
+-    pending.clear();
+-    child?.kill();
+-  }
+-  const shutdown = () => stop(new Error('Linux Computer Use backend shut down'));
+-  function send(message) {
+-    child.stdin.write(`${JSON.stringify(message)}\n`, error => { if (error) stop(error); });
+-  }
+-  function request(method, params) {
+-    if (failure) return Promise.reject(failure);
+-    return new Promise((resolve, reject) => {
+-      const id = ++sequence;
+-      const timer = setTimeout(() => stop(new Error(`Linux Computer Use ${method} timed out; not replayed`)), timeoutMs);
+-      pending.set(id, { resolve, reject, timer });
+-      send({ jsonrpc: '2.0', id, method, params });
+-    });
+-  }
+-  async function start() {
+-    if (failure) throw failure;
+-    if (!ready) ready = (async () => {
+-      child = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+-      child.on('error', error => stop(new Error(`Linux Computer Use backend: ${error.message}`)));
+-      child.on('exit', (code, signal) => stop(new Error(`Linux Computer Use backend exited (${signal ?? code}); not replayed`)));
+-      child.stdin.on('error', error => stop(error));
+-      child.stderr.resume();
+-      createInterface({ input: child.stdout }).on('line', line => {
+-        let message;
+-        try { message = parseBackendJson(line); }
+-        catch { stop(new Error('Linux Computer Use backend returned invalid JSON')); return; }
+-        const call = pending.get(message.id);
+-        if (!call) {
+-          if (message.method && message.id !== undefined) send({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Client requests are unsupported' } });
+-          return;
+-        }
+-        pending.delete(message.id);
+-        clearTimeout(call.timer);
+-        if (message.error) call.reject(new Error(message.error.message || 'Linux Computer Use RPC error'));
+-        else call.resolve(message.result);
+-      });
+-      await request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'linux-unified-computer-use', version: '1' } });
+-      send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+-    })();
+-    await ready;
+-  }
++  const shutdown = () => { session.close(); workers.close(); };
+   async function handleRpc(input) {
+     const { method, app, params } = validateNativeRequest(input);
+-    const target = nativeTarget(app);
++    await session.ready();
++    if (method === 'list_apps') return [...session.windows.values()].map(describe);
+     if (method === 'launch_app') {
+       const file = resolveDesktopEntry(app);
+-      const desktopId = basename(file, '.desktop').toLocaleLowerCase();
+-      const existing = await handleRpc({ method: 'list_apps' });
+-      const running = existing.find(window => window.displayName?.toLocaleLowerCase() === desktopId);
+-      if (running) return running;
+-      const before = new Set(existing.map(window => window.id));
+-      await runNativeCommand('gio', ['launch', file]);
+-      for (let attempt = 0; attempt < 60; attempt++) {
+-        const windows = await handleRpc({ method: 'list_apps' });
+-        const created = windows.find(window => !before.has(window.id) && window.displayName?.toLocaleLowerCase() === desktopId) ??
+-          windows.find(window => !before.has(window.id));
+-        if (created) return created;
+-        await new Promise(resolve => setTimeout(resolve, 150));
+-      }
+-      throw new Error(`Application started, but no new desktop window appeared for ${app}`);
++      const contents = readFileSync(file, 'utf8');
++      const wmClass = contents.match(/^StartupWMClass=(.+)$/m)?.[1].trim();
++      const ids = new Set([basename(file, '.desktop'), wmClass].filter(Boolean).map(id => id.toLowerCase()));
++      const w = await schedule('launch:' + session.socket, () =>
++        session.launch(ids, token => launchInBackground(file, contents, token)));
++      const b = session.bind(w);
++      await session.check(b);
++      return { ...describe(w), binding: b.key };
+     }
+-    if (method === 'toggle_maximize') {
+-      const state = await handleRpc({ method: 'get_app_state', app, params: { include_screenshot: false } });
+-      const id = state.window_context?.window_id;
+-      if (id === undefined || !/^\d+$/.test(String(id))) throw new Error('No niri window id for maximize');
+-      await runNativeCommand('niri', ['msg', 'action', 'maximize-window-to-edges', '--id', String(id)]);
+-      return { ok: true, window_id: String(id) };
+-    }
+-    await start();
+-    const result = await request('tools/call', { name: method === 'list_apps' ? 'list_windows' : method, arguments: { ...params, ...target } });
+-    const message = result?.content?.filter(item => item.type === 'text').map(item => item.text).join('\n');
+-    if (result?.isError) throw new Error(message || 'Linux Computer Use tool failed');
+-    let data = result?.structuredContent;
+-    if (data === undefined) {
+-      try { data = parseBackendJson(message); }
+-      catch { throw new Error('Linux Computer Use backend returned no structured result'); }
+-    }
+-    if (method === 'get_app_state' && data.window_error) throw new Error(data.window_error);
+-    if (data.ok === false) throw new Error(data.message || 'Linux Computer Use action failed');
+-    if (method === 'screenshot') {
+-      const images = result?.content?.filter(item => item.type === 'image') ?? [];
+-      if (data.cropped_to_window !== true || images.length !== 1 || !images[0].data || !/^image\//.test(images[0].mimeType)) {
+-        throw new Error('Linux Computer Use backend returned no valid targeted screenshot');
+-      }
+-      return { screenshot: { ...data, data_url: `data:${images[0].mimeType};base64,${images[0].data}` } };
+-    }
+-    if (method === 'list_apps') {
+-      if (data.error) throw new Error(data.error);
+-      return data.windows.map(window => ({ id: `linux-window:${window.window_id}`, displayName: window.app_id || window.wm_class || window.title || 'Linux app', title: window.title, isRunning: true, focused: window.focused }));
+-    }
+-    return data;
++    const w = session.resolve(app);
++    const id = String(w.id);
++    const binding = input.binding;
++    const firstRead = method === 'get_app_state' && binding === undefined;
++    const b = firstRead ? session.bind(w) : session.bindings.get(id);
++    if (!b || (!firstRead && binding !== b.key))
++      throw Error('Stale or missing window binding; use getApp again');
++    return schedule(session.socket + ':' + id, async () => {
++      if (!session.enabled || session.bindings.get(id) !== b) throw Error('Stale window binding');
++      if (method !== 'get_app_state') return act(session, b, method, params, workers);
++      if (!params.include_screenshot) return readState(session, workers, b, params);
++      // Hold the same window lane until both passive reads finish.
++      const [state, image] = await Promise.allSettled([
++        readState(session, workers, b, params),
++        act(session, b, 'screenshot', params, workers),
++      ]);
++      if (state.status === 'rejected') throw state.reason;
++      return { ...state.value, ...(image.status === 'fulfilled' ? image.value : { screenshot_error: image.reason.message }) };
++    });
+   }
+   return { handleRpc, shutdown };
+ }
+--- a/native-client.mjs
++++ b/native-client.mjs
+@@ -17,7 +17,7 @@
+   const axBackendOptions = options => backendOptions(options, [['maxNodes', 'max_nodes'], ['maxDepth', 'max_depth']]);
+   const screenshotBackendOptions = options => backendOptions(options, [
+     ['maxWidth', 'max_width'], ['maxHeight', 'max_height'], ['maxBytes', 'max_bytes'],
+-    ['scale', 'scale'], ['format', 'format'], ['quality', 'quality'],
++    ['region', 'region'], ['scale', 'scale'], ['format', 'format'], ['quality', 'quality'],
+   ]);
+   const meaningful = value => typeof value === 'string' ? value.replaceAll('\uFFFC', '').trim() || undefined : undefined;
+   const compactNode = node => {
+@@ -58,7 +58,7 @@
+   cua.listApps = async (options = {}) => emit(await call('list_apps'), options);
+   cua.listWindows = async (options = {}) => {
+     const windows = (await call('list_apps')).map(window => ({
+-      id: Number(window.id.slice('linux-window:'.length)),
++      id: Number.isSafeInteger(Number(window.id.slice('linux-window:'.length))) ? Number(window.id.slice('linux-window:'.length)) : window.id.slice('linux-window:'.length),
+       app: window.displayName,
+       ...(window.title ? { title: window.title } : {}),
+     }));
+@@ -75,17 +75,50 @@
+   cua.getState = linuxState;
+   cua.initialize = linuxState;
+   cua.getApp = async (app) => {
+-    if (app && typeof app === 'object' && Number.isSafeInteger(app.windowId) && app.windowId > 0) {
++    if (app && typeof app === 'object' && ((Number.isSafeInteger(app.windowId) && app.windowId > 0) || (typeof app.windowId === 'string' && /^[1-9]\d{0,19}$/.test(app.windowId)))) {
+       app = `linux-window:${app.windowId}`;
+     }
+     if (typeof app !== 'string' || !app.trim()) throw new Error('getApp requires { windowId } or a non-empty app id');
+     const unsupported = async () => { throw new Error('This native Linux Computer Use operation is not supported'); };
+-    const state = options => call('get_app_state', app, { include_screenshot: false, ...axBackendOptions(options) });
+-    let previousAccessibilityState;
++    let binding;
++    const send = (method, app, params) => runtime.rpc('sky', { method, app, params, binding });
++    // Merge only adjacent text requests in this turn for this exact handle.
++    // Flush before any key, pointer, read, or other operation.
++    let batch;
++    function flush() {
++      if (!batch) return;
++      const current = batch;
++      batch = undefined;
++      try { current.resolve(send('type_text', app, { text: current.text })); }
++      catch (error) { current.reject(error); }
++    }
++    function call(method, app, params = {}) {
++      if (method !== 'type_text' || typeof params.text !== 'string' || params.text.length > 128) {
++        flush();
++        return send(method, app, params);
++      }
++      if (batch && batch.text.length + params.text.length > 128) flush();
++      if (!batch) {
++        batch = { text: '' };
++        batch.result = new Promise((resolve, reject) => Object.assign(batch, {resolve, reject}));
++        Promise.resolve().then(flush);
++      }
++      batch.text += params.text;
++      return batch.result;
++    }
++    const state = async (options, withImage = false) => {
++      const result = await call('get_app_state', app, { include_screenshot: withImage, detailed: options?.compact === false, ...axBackendOptions(options), ...(withImage ? screenshotBackendOptions(options) : {}) });
++      if (!result.binding || (binding && result.binding !== binding)) throw Error('Invalid Niri binding');
++      binding = result.binding;
++      app = 'linux-window:' + result.window_context.window_id;
++      return result;
++    };
++    let previousAccessibilityState, previousNodes;
+     const screenshotMetadata = (result) => result.screenshot ? {
+       width: result.screenshot.width, height: result.screenshot.height,
+       coordinate_width: result.screenshot.coordinate_width,
+       coordinate_height: result.screenshot.coordinate_height,
++      region: result.screenshot.region,
+     } : undefined;
+     const axText = (result, options) => {
+       const compactTree = Array.isArray(result.accessibility_tree) ? result.accessibility_tree.map(compactNode) : [];
+@@ -93,21 +126,36 @@
+         accessibility_tree: compactTree,
+         window_context: result.window_context,
+         accessibility_error: result.accessibility_error,
++        accessibility_truncated: result.accessibility_truncated,
+         window_error: result.window_error,
+       };
+       const signature = JSON.stringify(accessibilityState);
+-      const unchanged = options?.disableDiffing !== true && options?.compact !== false && signature === previousAccessibilityState;
++      const unchanged = !result.accessibility_error && !result.accessibility_truncated && options?.disableDiffing !== true && options?.compact !== false && signature === previousAccessibilityState;
++      const baseline = previousNodes;
++      previousNodes = result.accessibility_error || result.accessibility_truncated ? undefined : compactTree;
+       previousAccessibilityState = signature;
+       if (unchanged) return JSON.stringify({
+         accessibility_tree_unchanged: true,
+         screenshot_error: result.screenshot_error,
+         screenshot: screenshotMetadata(result),
+       });
++      if (options?.changesOnly && baseline && !options.disableDiffing && options.compact !== false &&
++          !result.accessibility_error && !result.accessibility_truncated) {
++        return JSON.stringify({
++          accessibility_tree_delta: {
++            changed: compactTree.filter((node,i) => JSON.stringify(node) !== JSON.stringify(baseline[i])),
++            removed: baseline.slice(compactTree.length).map(node => node.index),
++          },
++          window_context: result.window_context, screenshot: screenshotMetadata(result),
++          screenshot_error: result.screenshot_error,
++        });
++      }
+       return JSON.stringify({
+         accessibility_tree: options?.compact === false ? result.accessibility_tree : compactTree,
+         window_context: result.window_context,
+         coordinates: { accessibility_bounds: 'screen', input: 'window-relative screenshot capture coordinates', guidance: 'Do not pass accessibility bounds directly to click or scroll; display scaling can differ. Use screenshot coordinate_width and coordinate_height.' },
+         accessibility_error: result.accessibility_error,
++        accessibility_truncated: result.accessibility_truncated,
+         window_error: result.window_error,
+         screenshot_error: result.screenshot_error,
+         screenshot: screenshotMetadata(result),
+@@ -120,7 +168,12 @@
+         runtime.write({ screenshot: screenshotMetadata(result), coordinates: 'window-relative; use coordinate_width and coordinate_height, not resized image dimensions' });
+         await runtime.emitImage(url);
+       }
+-      return Uint8Array.from(atob(url.slice(url.indexOf(',') + 1)), c => c.charCodeAt(0));
++      const encoded = url.slice(url.indexOf(',') + 1);
++      if (typeof Uint8Array.fromBase64 === 'function') return Uint8Array.fromBase64(encoded);
++      if (typeof Buffer !== 'undefined') return new Uint8Array(Buffer.from(encoded, 'base64'));
++      const binary = atob(encoded), bytes = new Uint8Array(binary.length);
++      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
++      return bytes;
+     };
+     const point = (target) => {
+       if (typeof target === 'number') throw new Error('Linux element-index actions are not supported; use window-relative [x,y] coordinates');
+@@ -131,12 +184,7 @@
+       getAXState: async (options = {}) => emit(axText(await state(options), options), options),
+       getScreenshot: async (options = {}) => screenshot(await call('screenshot', app, screenshotBackendOptions(options)), options),
+       getAXStateAndScreenshot: async (options = {}) => {
+-        // Capture raises the target first, so the passive AX observation sees
+-        // its resulting window state. Failed capture is reported, never retried.
+-        let capture;
+-        try { capture = await call('screenshot', app, screenshotBackendOptions(options)); }
+-        catch (error) { capture = { screenshot_error: error.message }; }
+-        const result = { ...await state(options), ...capture };
++        const result = await state(options, true);
+         return { state: emit(axText(result, options), options), ...(result.screenshot ? { screenshot: await screenshot(result, options) } : {}) };
+       },
+       click: (location, options = {}) => call('click', app, { ...point(location), button: options.mouseButton ?? 'left', click_count: options.clickCount ?? 1, relative: true }),
+@@ -163,12 +211,13 @@
+       },
+       selectText: unsupported, setValue: unsupported, performSecondaryAction: unsupported,
+     };
+-    emit('Linux native app APIs: getAXState({disableDiffing?,compact?,maxNodes?,maxDepth?}), getScreenshot({maxWidth?,maxHeight?,maxBytes?,scale?,format?,quality?}), getAXStateAndScreenshot() with both option sets, click([x,y], {mouseButton?,clickCount?}), drag([startX,startY], [endX,endY]), pressKey(key), typeText(text), scroll([x,y], direction, pages?), paste(text), toggleMaximize(). AX state is compact and unchanged compact projections are suppressed by default; pass disableDiffing:true for a fresh compact tree or compact:false for full backend node metadata. Screenshot APIs bring the selected window forward and emit images themselves; getAXState() remains passive. Click/drag/scroll coordinates are window-relative in the reported screenshot coordinate_width/coordinate_height space; screenshots may be downscaled. Accessibility bounds are screen coordinates and must not be passed directly to click, drag, or scroll; display scaling can differ. Native window_context is retained for geometry inspection. toggleMaximize targets the bound niri window by id and toggles maximization to monitor edges. Element-index actions, rich paste, selectText, setValue, and secondary actions are unsupported. Input uses the Linux backend and may require OS permissions.');
++    emit('Linux native app APIs: getAXState({disableDiffing?,changesOnly?,compact?,maxNodes?,maxDepth?}), getScreenshot({maxWidth?,maxHeight?,maxBytes?,scale?,format?,quality?,region?}), getAXStateAndScreenshot() with both option sets, click([x,y], {mouseButton?,clickCount?}), drag([startX,startY], [endX,endY]), pressKey(key), typeText(text), scroll([x,y], direction, pages?), paste(text), toggleMaximize(). Region is {x,y,width,height} in original window pixels; add the region origin after undoing image scaling. Input remains relative to the whole window. changesOnly:true returns changed nodes and removed indices after a baseline. AX state is compact and unchanged compact projections are suppressed by default; pass disableDiffing:true for a fresh compact tree or compact:false for full backend node metadata. Screenshots and AX reads stay in the background. Input pauses when the user focuses the target process. Rebind after a disconnect. Click/drag/scroll coordinates are window-relative in the reported screenshot coordinate_width/coordinate_height space; screenshots may be downscaled. Accessibility bounds are screen coordinates and must not be passed directly to click, drag, or scroll; display scaling can differ. Native window_context is retained for geometry inspection. toggleMaximize targets the bound niri window by id and toggles maximization to monitor edges. Element-index actions, rich paste, selectText, setValue, and secondary actions are unsupported. Input uses the Linux backend and may require OS permissions.');
+     try { await target.getAXState(); }
+     catch (error) {
+       if (app.startsWith('linux-window:') || !/No window matched/i.test(error.message)) throw error;
+       const launched = await call('launch_app', app);
+       app = launched.id;
++      binding = launched.binding;
+       await target.getAXState();
+     }
+     return target;
+--- a/native-protocol.mjs
++++ b/native-protocol.mjs
+@@ -4,8 +4,8 @@
+   list_apps: [],
+   launch_app: [],
+   toggle_maximize: [],
+-  get_app_state: ['include_screenshot', 'max_nodes', 'max_depth', 'max_width', 'max_height', 'max_bytes', 'scale', 'format', 'quality'],
+-  screenshot: ['max_width', 'max_height', 'max_bytes', 'scale', 'format', 'quality'],
++  get_app_state: ['detailed', 'include_screenshot', 'max_nodes', 'max_depth', 'max_width', 'max_height', 'max_bytes', 'scale', 'format', 'quality', 'region'],
++  screenshot: ['max_width', 'max_height', 'max_bytes', 'scale', 'format', 'quality', 'region'],
+   click: ['x', 'y', 'button', 'click_count', 'relative'],
+   scroll: ['x', 'y', 'direction', 'pages', 'relative'],
+   drag: ['start_x', 'start_y', 'end_x', 'end_y', 'relative'],
+@@ -20,6 +20,14 @@
+     }
+   };
+   if (params.include_screenshot !== undefined && typeof params.include_screenshot !== 'boolean') throw new Error('Invalid native include_screenshot parameter');
++  if (params.detailed !== undefined && typeof params.detailed !== 'boolean') throw Error('Invalid AX detail flag');
++  if (params.region !== undefined) {
++    const r = params.region;
++    const keys = ['x','y','width','height'];
++    if (!r || typeof r !== 'object' || Array.isArray(r) || Object.keys(r).some(k => !keys.includes(k)) ||
++        keys.some(k => !Number.isSafeInteger(r[k]) || r[k] < (k==='x'||k==='y'?0:1)))
++      throw Error('Invalid screenshot region');
++  }
+   integer('max_nodes', 1, 2000);
+   integer('max_depth', 0, 64);
+   integer('max_width', 1, 4096);
